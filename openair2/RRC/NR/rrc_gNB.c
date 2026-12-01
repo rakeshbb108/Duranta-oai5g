@@ -4214,6 +4214,10 @@ void *rrc_gnb_task(void *args_p)
         rrc_gNB_process_XNAP_HANDOVER_CANCEL(RC.nrrrc[instance], &XNAP_HANDOVER_CANCEL(msg_p));
         break;
 
+      case XNAP_RELOC_OVERALL_EXPIRY:
+        rrc_gNB_process_XNAP_RELOC_OVERALL_EXPIRY(RC.nrrrc[instance], &XNAP_RELOC_OVERALL_EXPIRY(msg_p));
+        break;
+
       default:
         LOG_E(NR_RRC, "[gNB %ld] Received unexpected message %s\n", instance, msg_name_p);
         break;
