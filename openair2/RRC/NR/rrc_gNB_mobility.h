@@ -22,8 +22,22 @@ typedef enum {
   HO_CAUSE_UNSPECIFIED,
   HO_CAUSE_FAILURE_IN_TARGET, // failure in the target 5GC/NG-RAN node or target system
   HO_CAUSE_RADIO_INTERFACE_FAILURE, // failure in the radio interface procedure, e.g. reestablishment
+  HO_CAUSE_PREP_TIMER_EXPIRY, // no answer of the target in time: TNGRELOCprep, TXnRELOCprep
 } nr_ho_cause_t;
 typedef void (*ho_cancel_t)(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue, nr_ho_cause_t cause);
+/* overall guard timer expired: drop the handover's protocol state, return the cause of the
+ * UE Context Release Request to the AMF */
+typedef ngap_cause_t (*ho_overall_expiry_t)(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue);
+
+/* handover guard timers of the source, per handover type; 0: not used */
+typedef struct {
+  // from the request to the target until its answer (TNGRELOCprep, TXnRELOCprep)
+  uint32_t prep_ms;
+  // from the answer of the target until the end of the handover (TNGRELOCoverall, TXnRELOCoverall)
+  uint32_t overall_ms;
+} nr_ho_guard_t;
+
+typedef enum { HO_TIMER_NONE, HO_TIMER_PREP, HO_TIMER_OVERALL } nr_ho_timer_t;
 typedef int (*ho_status_transfer_t)(gNB_RRC_INST *rrc,
                                     gNB_RRC_UE_t *UE,
                                     const int n_to_mod,
@@ -51,6 +65,14 @@ typedef struct nr_ho_source_cu {
   ho_status_transfer_t ho_status_transfer;
   /// old (source) downlink tunnel
   gtpu_tunnel_t old_du_tunnel_config;
+  /// guard timer durations of this handover type
+  nr_ho_guard_t guard;
+  /// called on overall guard timer expiry (NULL if overall_ms is 0)
+  ho_overall_expiry_t ho_overall_expiry;
+  /// running guard timer, its ITTI timer and the message it sends on expiry
+  nr_ho_timer_t timer;
+  long timer_id;
+  void *timer_msg;
 } nr_ho_source_cu_t;
 
 /* acknowledgement of handover request. buf+len is the RRC Reconfiguration */
@@ -96,6 +118,8 @@ void nr_rrc_trigger_f1_ho(gNB_RRC_INST *rrc,
                           const nr_rrc_cell_container_t *target_cell);
 void nr_rrc_trigger_f1_ho_for_pdcp_count_wrap(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue);
 void nr_rrc_finalize_ho(gNB_RRC_UE_t *ue);
+void nr_rrc_ho_start_guard(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue, nr_ho_guard_t guard, ho_overall_expiry_t overall_expiry);
+void nr_rrc_ho_timer_expired(gNB_RRC_INST *rrc, const nr_rrc_ho_timer_expiry_t *expiry);
 void nr_rrc_n2_ho_failure(gNB_RRC_INST *rrc, uint32_t gnb_ue_id, nr_ho_cause_t cause);
 
 void nr_rrc_trigger_n2_ho(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue, const nr_neighbour_cell_t *neighbour_config);

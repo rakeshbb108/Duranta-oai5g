@@ -113,6 +113,92 @@ static void free_ho_ctx(nr_handover_context_t *ho_ctx)
   free(ho_ctx);
 }
 
+/* Handover guard timers at the source, common to all handover types: the prep timer runs from
+ * the request to the target until its answer, then the overall timer until the end of the
+ * handover. One ITTI timer of the RRC task, kept in the source context. */
+
+static const char *ho_timer2str(nr_ho_timer_t timer)
+{
+  return timer == HO_TIMER_PREP ? "prep" : timer == HO_TIMER_OVERALL ? "overall" : "none";
+}
+
+static void ho_stop_timer(nr_ho_source_cu_t *source, uint32_t rrc_ue_id)
+{
+  if (source->timer == HO_TIMER_NONE)
+    return;
+  /* a timer that expired is no longer known to ITTI: its message is queued already, and dropped
+   * as stale on reception */
+  if (timer_remove(source->timer_id) == 0)
+    itti_free(TASK_RRC_GNB, source->timer_msg);
+  LOG_I(NR_RRC, "UE %u: handover %s timer stopped\n", rrc_ue_id, ho_timer2str(source->timer));
+  source->timer = HO_TIMER_NONE;
+  source->timer_id = 0;
+  source->timer_msg = NULL;
+}
+
+/* (re)start guard timer `timer` of the source handover context, none if duration_ms is 0 */
+static void ho_start_timer(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue, nr_ho_timer_t timer, uint32_t duration_ms)
+{
+  nr_ho_source_cu_t *source = ue->ho_context->source;
+  ho_stop_timer(source, ue->rrc_ue_id);
+  if (duration_ms == 0)
+    return;
+  /* on expiry, the RRC task sends the timer argument, this message, to itself */
+  MessageDef *msg = itti_alloc_new_message(TASK_RRC_GNB, rrc->module_id, NR_RRC_HO_TIMER_EXPIRY);
+  long timer_id = 0;
+  int rc =
+      timer_setup(duration_ms / 1000, (duration_ms % 1000) * 1000, TASK_RRC_GNB, rrc->module_id, TIMER_ONE_SHOT, msg, &timer_id);
+  AssertFatal(rc == 0, "UE %u: cannot start handover %s timer\n", ue->rrc_ue_id, ho_timer2str(timer));
+  /* the RRC task's timers expire in its own loop: the message cannot be sent before this */
+  NR_RRC_HO_TIMER_EXPIRY(msg) = (nr_rrc_ho_timer_expiry_t){.rrc_ue_id = ue->rrc_ue_id, .timer_id = timer_id};
+  source->timer = timer;
+  source->timer_id = timer_id;
+  source->timer_msg = msg;
+  LOG_I(NR_RRC, "UE %u: handover %s timer started, %u ms\n", ue->rrc_ue_id, ho_timer2str(timer), duration_ms);
+}
+
+/** @brief Start the prep guard timer of the handover, once the request is sent to the target.
+ *  The overall timer starts when the target answers, see rrc_gNB_trigger_reconfiguration_for_handover() */
+void nr_rrc_ho_start_guard(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue, nr_ho_guard_t guard, ho_overall_expiry_t overall_expiry)
+{
+  DevAssert(ue->ho_context && ue->ho_context->source);
+  DevAssert(guard.overall_ms == 0 || overall_expiry != NULL);
+  ue->ho_context->source->guard = guard;
+  ue->ho_context->source->ho_overall_expiry = overall_expiry;
+  ho_start_timer(rrc, ue, HO_TIMER_PREP, guard.prep_ms);
+}
+
+/** @brief A handover guard timer expired (NR_RRC_HO_TIMER_EXPIRY)
+ *  prep: no answer of the target, cancel the handover; the UE stays on the source
+ *  (TS 38.413 §8.4.1.3, TS 38.423 §8.2.1.3).
+ *  overall: the handover did not end, request the AMF to release the UE
+ *  (TS 38.413 §8.4.1.2, TS 38.423 §8.2.7.4). */
+void nr_rrc_ho_timer_expired(gNB_RRC_INST *rrc, const nr_rrc_ho_timer_expiry_t *expiry)
+{
+  rrc_gNB_ue_context_t *ue_ctx = rrc_gNB_get_ue_context(rrc, expiry->rrc_ue_id);
+  gNB_RRC_UE_t *ue = ue_ctx ? &ue_ctx->ue_context : NULL;
+  nr_ho_source_cu_t *source = ue && ue->ho_context ? ue->ho_context->source : NULL;
+  /* stale: the timer was stopped or replaced, or the handover ended, after it expired */
+  if (source == NULL || source->timer_id != expiry->timer_id)
+    return;
+  const nr_ho_timer_t timer = source->timer;
+  /* the task loop frees the message */
+  source->timer = HO_TIMER_NONE;
+  source->timer_id = 0;
+  source->timer_msg = NULL;
+
+  if (timer == HO_TIMER_PREP) {
+    LOG_W(NR_RRC, "UE %u: handover prep timer expired, cancelling the handover\n", ue->rrc_ue_id);
+    source->ho_cancel(rrc, ue, HO_CAUSE_PREP_TIMER_EXPIRY);
+    nr_rrc_finalize_ho(ue);
+    return;
+  }
+  LOG_W(NR_RRC, "UE %u: handover overall timer expired, requesting the AMF to release the UE\n", ue->rrc_ue_id);
+  const ngap_cause_t cause = source->ho_overall_expiry(rrc, ue);
+  nr_rrc_finalize_ho(ue);
+  rrc_gNB_send_NGAP_UE_CONTEXT_RELEASE_REQ(rrc->module_id, ue_ctx, cause);
+}
+
 /** @brief Apply target handover context: update F1AP associations and RNTI */
 void nr_rrc_apply_target_context(gNB_RRC_UE_t *UE)
 {
@@ -232,6 +318,11 @@ static void rrc_deliver_ue_ctxt_modif_req(void *deliver_pdu_data, ue_id_t ue_id,
 
 void rrc_gNB_trigger_reconfiguration_for_handover(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue, uint8_t *rrc_reconf, int rrc_reconf_len)
 {
+  /* the target answered, the UE gets the handover command: the prep timer is replaced by the
+   * overall timer (TS 38.413 §8.4.1.2, TS 38.423 §8.2.1.2) */
+  if (ue->ho_context && ue->ho_context->source)
+    ho_start_timer(rrc, ue, HO_TIMER_OVERALL, ue->ho_context->source->guard.overall_ms);
+
   f1_ue_data_t ue_data = cu_get_f1_ue_data(ue->rrc_ue_id);
 
   TransmActionInd_t transmission_action_indicator = TransmActionInd_STOP;
@@ -351,6 +442,12 @@ static void nr_rrc_f1_ho_complete(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE)
         source_ctx->cell->assoc_id);
 }
 
+/* handover guard timers, per type: durations not specified by 3GPP; overall above T304 (2000 ms) */
+/* F1: none yet, the cancel needs the target DU UE ID, unknown without UE Context Setup Response */
+static const nr_ho_guard_t f1_ho_guard = {.prep_ms = 0, .overall_ms = 0};
+static const nr_ho_guard_t n2_ho_guard = {.prep_ms = 1000, .overall_ms = 3000};
+static const nr_ho_guard_t xn_ho_guard = {.prep_ms = 1000, .overall_ms = 3000};
+
 static void nr_rrc_cancel_f1_ho(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, nr_ho_cause_t cause)
 {
   DevAssert(UE->ho_context != NULL);
@@ -365,6 +462,7 @@ static void nr_rrc_cancel_f1_ho(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, nr_ho_cause
     case HO_CAUSE_UNSPECIFIED:
     case HO_CAUSE_FAILURE_IN_TARGET:
     case HO_CAUSE_RADIO_INTERFACE_FAILURE: // the target DU UE context is released for any cancel
+    case HO_CAUSE_PREP_TIMER_EXPIRY:
       cmd.cause_value = 5; // 5 = F1AP_CauseRadioNetwork_interaction_with_other_procedure
       break;
   }
@@ -433,7 +531,8 @@ static void _nr_rrc_trigger_f1_ho(gNB_RRC_INST *rrc,
   ho_req_ack_t ack = nr_rrc_f1_ho_acknowledge;
   ho_success_t success = nr_rrc_f1_ho_complete;
   ho_cancel_t cancel = nr_rrc_cancel_f1_ho;
-  nr_initiate_handover(rrc, ue, source_cell, &hpi, ack, success, cancel, NULL);
+  if (nr_initiate_handover(rrc, ue, source_cell, &hpi, ack, success, cancel, NULL))
+    nr_rrc_ho_start_guard(rrc, ue, f1_ho_guard, NULL);
   free_byte_array(hpi);
 }
 
@@ -459,8 +558,10 @@ void nr_rrc_trigger_f1_ho_for_pdcp_count_wrap(gNB_RRC_INST *rrc,
 
 void nr_rrc_finalize_ho(gNB_RRC_UE_t *ue)
 {
-  if (ue->ho_context->source)
+  if (ue->ho_context->source) {
+    ho_stop_timer(ue->ho_context->source, ue->rrc_ue_id);
     free_byte_array(ue->ho_context->source->old_cgc);
+  }
   free_ho_ctx(ue->ho_context);
   ue->ho_context = NULL;
 }
@@ -713,8 +814,17 @@ static void nr_rrc_n2_ho_cancel(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, nr_ho_cause
     case HO_CAUSE_RADIO_INTERFACE_FAILURE: // the AMF is told the handover is cancelled, whatever the reason
       ngap_cause.value = NGAP_CAUSE_RADIO_NETWORK_HANDOVER_CANCELLED;
       break;
+    case HO_CAUSE_PREP_TIMER_EXPIRY:
+      ngap_cause.value = NGAP_CAUSE_RADIO_NETWORK_TNGRELOCPREP_EXPIRY;
+      break;
   }
   rrc_gNB_send_NGAP_HANDOVER_CANCEL(rrc->module_id, UE, ngap_cause);
+}
+
+/** @brief TNGRELOCoverall expired: no UE Context Release Command from the AMF */
+static ngap_cause_t nr_rrc_n2_ho_overall_expiry(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE)
+{
+  return (ngap_cause_t){.type = NGAP_CAUSE_RADIO_NETWORK, .value = NGAP_CAUSE_RADIO_NETWORK_TNGRELOCOVERALL_EXPIRY};
 }
 
 /** @brief Callback function to trigger NG Handover Failure on the target gNB, to inform the AMF
@@ -728,6 +838,7 @@ void nr_rrc_n2_ho_failure(gNB_RRC_INST *rrc, uint32_t gnb_ue_id, nr_ho_cause_t c
                                   .cause.type = NGAP_CAUSE_RADIO_NETWORK};
   switch (cause) {
     case HO_CAUSE_UNSPECIFIED:
+    case HO_CAUSE_PREP_TIMER_EXPIRY: // source only
       fail.cause.value = NGAP_CAUSE_RADIO_NETWORK_UNSPECIFIED;
       break;
     case HO_CAUSE_FAILURE_IN_TARGET:
@@ -808,6 +919,7 @@ void nr_rrc_trigger_n2_ho(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue, const nr_neighbou
 
   rrc_gNB_send_NGAP_HANDOVER_REQUIRED(rrc, ue, neighbour_config, hoPrepInfo);
   free_byte_array(hoPrepInfo);
+  nr_rrc_ho_start_guard(rrc, ue, n2_ho_guard, nr_rrc_n2_ho_overall_expiry);
 }
 
 void nr_HO_N2_trigger_telnet(gNB_RRC_INST *rrc, uint32_t neighbour_pci, uint32_t rrc_ue_id)
@@ -874,6 +986,7 @@ static void nr_rrc_xn_ho_failure(gNB_RRC_INST *rrc, uint32_t gnb_ue_id, nr_ho_ca
   switch (cause) {
     case HO_CAUSE_UNSPECIFIED:
     case HO_CAUSE_FAILURE_IN_TARGET: // no failure-in-target cause in XnAP (TS 38.423 §9.2.3.2)
+    case HO_CAUSE_PREP_TIMER_EXPIRY: // source only
       xn_cause.value = XNAP_CAUSE_RADIO_NETWORK_LAYER_UNSPECIFIED;
       break;
     case HO_CAUSE_RADIO_INTERFACE_FAILURE:
@@ -898,9 +1011,22 @@ static void nr_rrc_xn_ho_cancel(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE, nr_ho_cause
     case HO_CAUSE_RADIO_INTERFACE_FAILURE:
       xn_cause.value = XNAP_CAUSE_RADIO_NETWORK_LAYER_FAILURE_IN_THE_RADIO_INTERFACE_PROCEDURE;
       break;
+    case HO_CAUSE_PREP_TIMER_EXPIRY:
+      xn_cause.value = XNAP_CAUSE_RADIO_NETWORK_LAYER_TXN_RELOCPREP_EXPIRY;
+      break;
   }
   LOG_D(NR_RRC, "Xn HO source: UE %d: cancelling the handover towards the target\n", UE->rrc_ue_id);
   rrc_gNB_send_XNAP_HANDOVER_CANCEL(rrc, UE->rrc_ue_id, xn_cause);
+}
+
+/** @brief TXnRELOCoverall expired: no UE Context Release from the target */
+static ngap_cause_t nr_rrc_xn_ho_overall_expiry(gNB_RRC_INST *rrc, gNB_RRC_UE_t *UE)
+{
+  /* XnAP then ignores a late UE Context Release from the target */
+  xn_ue_data_t xn_ue;
+  if (xn_get_ue(XN_ROLE_SOURCE, UE->rrc_ue_id, &xn_ue))
+    xn_remove_ue_by_xnap_id(xn_ue.s_ng_node_ue_xnap_id);
+  return (ngap_cause_t){.type = NGAP_CAUSE_RADIO_NETWORK, .value = NGAP_CAUSE_RADIO_NETWORK_TXNRELOCOVERALL_EXPIRY};
 }
 
 /** @brief Callback invoked when F1 UE Context Setup is complete during Xn HO:
@@ -1016,6 +1142,8 @@ void nr_rrc_trigger_xn_ho(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue, const nr_neighbou
   if (!rrc_gNB_send_XNAP_HANDOVER_REQUEST(rrc, ue, neighbour_config, hoPrepInfo)) {
     LOG_E(NR_RRC, "UE %d: Xn HO failed — could not send HandoverRequest\n", ue->rrc_ue_id);
     nr_rrc_finalize_ho(ue);
+  } else {
+    nr_rrc_ho_start_guard(rrc, ue, xn_ho_guard, nr_rrc_xn_ho_overall_expiry);
   }
   free_byte_array(hoPrepInfo);
 }
