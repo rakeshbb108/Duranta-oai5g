@@ -851,6 +851,7 @@ static bool evaluate_rsrp_report(NR_UE_info_t *UE,
   NR_mac_stats_t *stats = &UE->mac_stats;
   // including ssb rsrp in mac stats
   stats->inst_rsrp = rsrp_report->r[0].RSRP; // RIS work related
+  ris_trace_report('R', UE->rnti, rsrp_report->r[0].RSRP);
   stats->cumul_rsrp += rsrp_report->r[0].RSRP;
   stats->num_rsrp_meas++;
 
@@ -932,6 +933,7 @@ static void evaluate_cqi_report(nr_cell_sched_t *cell,
   sched_ctrl->dl_max_mcs = get_mcs_from_cqi(mcs_table, cqi_Table, cqi_idx);
 
   LOG_D(MAC, "Reported CQI = %d, dl_max_mcs %d\n", temp_cqi, sched_ctrl->dl_max_mcs);
+  ris_trace_report('Q', UE->rnti, cqi_idx); // RIS work related
 }
 
 static uint8_t evaluate_pmi_report(const uint8_t *payload,

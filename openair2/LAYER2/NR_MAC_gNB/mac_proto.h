@@ -20,6 +20,8 @@
 #define NR_MAX_SUPPORTED_DL_LAYERS 4
 
 void set_cset_offset(uint16_t);
+/* RIS work related: CSV trace hook, see gNB_scheduler_dlsch.c (env RIS_TRACE_CSV) */
+void ris_trace_report(char kind, int rnti, int value);
 void get_K1_K2(int N1, int N2, int *K1, int *K2, int layers);
 int get_NTN_Koffset(const NR_ServingCellConfigCommon_t *scc);
 bool is_ssb_configured(const NR_ServingCellConfigCommon_t *scc, int ssb_index);

@@ -6,6 +6,8 @@
  * \brief       procedures related to gNB for the DLSCH transport channel
  */
 
+#include <stdio.h>
+#include <time.h>
 #include "common/utils/nr/nr_common.h"
 /*MAC*/
 #include "LAYER2/NR_MAC_COMMON/nr_mac.h"
@@ -53,6 +55,59 @@ static float ris_pf_alpha(void)
     LOG_I(NR_MAC, "RIS PF throughput EWMA alpha = %g\n", alpha);
   }
   return alpha;
+}
+
+/* RIS work related: optional CSV trace for offline analysis (tools/ris/ris_analyze.py).
+ * Enabled with env RIS_TRACE_CSV=<file>. One row per event:
+ *   kind,t_ns,frame,slot,rnti,mcs,rbs,tbs,round,layers,cqi,rsrp,bler,thr_bps
+ *   G = DL grant (every PDSCH sent), R = SSB RSRP report, Q = CQI report.
+ * Fields that do not apply to an event are -1. Written by the (single) MAC scheduler thread. */
+static FILE *ris_trace_fp = NULL;
+static int ris_trace_state = -1; /* -1 not initialised, 0 disabled, 1 enabled */
+static long long ris_trace_last_flush_ns = 0;
+
+static long long ris_now_ns(void)
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static bool ris_trace_enabled(void)
+{
+  if (ris_trace_state < 0) {
+    ris_trace_state = 0;
+    const char *path = getenv("RIS_TRACE_CSV");
+    if (path != NULL && path[0] != '\0') {
+      ris_trace_fp = fopen(path, "w");
+      if (ris_trace_fp == NULL) {
+        LOG_E(NR_MAC, "RIS_TRACE_CSV: cannot open \"%s\" for writing, tracing disabled\n", path);
+      } else {
+        fprintf(ris_trace_fp, "kind,t_ns,frame,slot,rnti,mcs,rbs,tbs,round,layers,cqi,rsrp,bler,thr_bps\n");
+        ris_trace_state = 1;
+        LOG_I(NR_MAC, "RIS trace CSV enabled: %s\n", path);
+      }
+    }
+  }
+  return ris_trace_state == 1;
+}
+
+static void ris_trace_row(char kind, int frame, int slot, int rnti, int mcs, int rbs, int tbs, int round, int layers, int cqi, int rsrp, float bler, float thr)
+{
+  if (!ris_trace_enabled())
+    return;
+  const long long now = ris_now_ns();
+  fprintf(ris_trace_fp, "%c,%lld,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.6f,%.1f\n", kind, now, frame, slot, rnti, mcs, rbs, tbs, round, layers, cqi, rsrp, bler, thr);
+  if (now - ris_trace_last_flush_ns > 1000000000LL) { /* flush about once per second, survives kill */
+    fflush(ris_trace_fp);
+    ris_trace_last_flush_ns = now;
+  }
+}
+
+/* called from gNB_scheduler_uci.c: kind 'R' (value = SSB RSRP) or 'Q' (value = wideband CQI) */
+void ris_trace_report(char kind, int rnti, int value)
+{
+  ris_trace_row(kind, -1, -1, rnti, -1, -1, -1, -1, -1, kind == 'Q' ? value : -1, kind == 'R' ? value : -1, -1.0f, -1.0f);
 }
 
 static int ris_dl_max_mcs_from_rsrp(int inst_rsrp, int default_max_mcs)
@@ -1252,6 +1307,20 @@ static void generate_dl_mac_pdu(gNB_MAC_INST *mac,
 
     /* RIS work related */
     LOG_D(NR_MAC, "%d.%2d Sched UE %04x MCS %d RSRP %d Thr %f Bytes %d RBs %d BLER %.6f\n", frame, slot, UE->rnti, sched_pdsch->mcs, UE->mac_stats.inst_rsrp, UE->dl_thr_ue, UE->mac_stats.dl.current_bytes, UE->mac_stats.dl.current_rbs, sched_ctrl->dl_bler_stats.bler);
+
+    ris_trace_row('G',
+                  frame,
+                  slot,
+                  UE->rnti,
+                  sched_pdsch->mcs,
+                  sched_pdsch->rbSize,
+                  TBS,
+                  harq->round,
+                  sched_pdsch->nrOfLayers,
+                  sched_ctrl->CSI_report.cri_ri_li_pmi_cqi_report.wb_cqi_1tb,
+                  UE->mac_stats.inst_rsrp,
+                  sched_ctrl->dl_bler_stats.bler,
+                  UE->dl_thr_ue);
 
     /* save retransmission information */
     harq->sched_pdsch = *sched_pdsch;
