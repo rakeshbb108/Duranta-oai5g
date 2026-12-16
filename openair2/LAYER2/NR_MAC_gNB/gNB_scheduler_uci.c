@@ -850,6 +850,7 @@ static bool evaluate_rsrp_report(NR_UE_info_t *UE,
 
   NR_mac_stats_t *stats = &UE->mac_stats;
   // including ssb rsrp in mac stats
+  stats->inst_rsrp = rsrp_report->r[0].RSRP; // RIS work related
   stats->cumul_rsrp += rsrp_report->r[0].RSRP;
   stats->num_rsrp_meas++;
 

@@ -20,6 +20,25 @@
 #include "executables/softmodem-common.h"
 #include "../../../nfapi/oai_integration/vendor_ext.h"
 
+/* RIS work related: optional RSRP-based DL max MCS cap. Enabled with env RIS_RSRP_MCS_CAP=1 (read once). */
+static bool ris_rsrp_mcs_cap_enabled(void)
+{
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char *e = getenv("RIS_RSRP_MCS_CAP");
+    enabled = (e != NULL && atoi(e) != 0);
+    LOG_I(NR_MAC, "RIS RSRP-based DL max MCS cap %s\n", enabled ? "ENABLED" : "disabled");
+  }
+  return enabled;
+}
+
+static int ris_dl_max_mcs_from_rsrp(int inst_rsrp, int default_max_mcs)
+{
+  if (!ris_rsrp_mcs_cap_enabled())
+    return default_max_mcs;
+  return inst_rsrp > -106 ? 20 : (inst_rsrp > -112 ? 15 : 9);
+}
+
 ////////////////////////////////////////////////////////
 /////* DLSCH MAC PDU generation (6.1.2 TS 38.321) */////
 ////////////////////////////////////////////////////////
@@ -448,7 +467,9 @@ static int collect_dl_candidates(nr_cell_sched_t *cell,
      * UEs don't get stuck with stale byte counts. */
     NR_mac_dir_stats_t *stats = &UE->mac_stats.dl;
     float instant_bps = (float)stats->current_bytes * 8.0f * dl_slots_per_s;
-    UE->dl_thr_ue = (1 - 0.01f) * UE->dl_thr_ue + 0.01f * instant_bps;
+    // RIS work related: slower throughput filter for PF (was 0.01f)
+    const float ris_thr_a = 0.00005f;
+    UE->dl_thr_ue = (1 - ris_thr_a) * UE->dl_thr_ue + ris_thr_a * instant_bps;
     UE->dl_thr_ue_display = (1 - 0.001f) * UE->dl_thr_ue_display + 0.001f * instant_bps;
     stats->current_bytes = 0;
     stats->current_rbs = 0;
@@ -467,7 +488,10 @@ static int collect_dl_candidates(nr_cell_sched_t *cell,
     const NR_bler_options_t *bo = &cell->dl_bler;
     bwp_info_t bwp_info = get_pdsch_bwp_start_size(cell, UE);
     const int max_mcs_table = current_BWP->mcsTableIdx == 1 ? 27 : 28;
-    const int max_mcs = min(sched_ctrl->dl_max_mcs, min(max_mcs_table, bo->max_mcs));
+    // RIS work related: optionally replace CQI/SINR-derived dl_max_mcs by an RSRP-based cap
+    const int ue_dl_max_mcs = ris_dl_max_mcs_from_rsrp(UE->mac_stats.inst_rsrp, sched_ctrl->dl_max_mcs);
+    const int max_mcs = min(ue_dl_max_mcs, min(max_mcs_table, bo->max_mcs));
+    LOG_D(NR_MAC, "max_mcs is %d (dl_max_mcs %d, RSRP %d)\n", max_mcs, ue_dl_max_mcs, UE->mac_stats.inst_rsrp); // RIS work related
 
     /* QoS / slice info — extract from first DRB for external policies */
     uint64_t fiveQI = 0;
@@ -1202,6 +1226,9 @@ static void generate_dl_mac_pdu(gNB_MAC_INST *mac,
     UE->mac_stats.dl.current_rbs = sched_pdsch->rbSize;
     UE->mac_stats.dl.total_sdu_bytes += dlsch_total_bytes;
     mac->mac_stats.dl.used_prb_aggregate += sched_pdsch->rbSize;
+
+    /* RIS work related */
+    LOG_D(NR_MAC, "%d.%2d Sched UE %04x MCS %d RSRP %d Thr %f Bytes %d RBs %d BLER %.6f\n", frame, slot, UE->rnti, sched_pdsch->mcs, UE->mac_stats.inst_rsrp, UE->dl_thr_ue, UE->mac_stats.dl.current_bytes, UE->mac_stats.dl.current_rbs, sched_ctrl->dl_bler_stats.bler);
 
     /* save retransmission information */
     harq->sched_pdsch = *sched_pdsch;

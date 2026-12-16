@@ -806,6 +806,7 @@ typedef struct NR_mac_stats {
   uint32_t ulsch_DTX;
   uint64_t ulsch_total_bytes_scheduled;
   uint32_t pucch0_DTX;
+  int inst_rsrp; // RIS work related: last reported SSB RSRP
   int cumul_rsrp;
   uint32_t num_rsrp_meas;
   int cumul_sinrx10;
