@@ -32,6 +32,29 @@ static bool ris_rsrp_mcs_cap_enabled(void)
   return enabled;
 }
 
+/* RIS work related: PF EWMA parameter alpha, set with env RIS_PF_ALPHA (read once).
+ * Valid range (0, 1]. Default 0.00005 (~10 s averaging window at 30 kHz SCS, 0.5 ms slots).
+ * Upstream default is 0.01. Alpha is applied once per slot: window Tc [s] = 1 / (alpha * slots_per_s). */
+#define RIS_PF_ALPHA_DEFAULT 0.00005f
+static float ris_pf_alpha(void)
+{
+  static float alpha = -1.0f;
+  if (alpha < 0.0f) {
+    alpha = RIS_PF_ALPHA_DEFAULT;
+    const char *e = getenv("RIS_PF_ALPHA");
+    if (e != NULL) {
+      char *end = NULL;
+      const double v = strtod(e, &end);
+      if (end != e && *end == '\0' && v > 0.0 && v <= 1.0)
+        alpha = (float)v;
+      else
+        LOG_E(NR_MAC, "RIS_PF_ALPHA=\"%s\" invalid (need 0 < alpha <= 1), using default %g\n", e, RIS_PF_ALPHA_DEFAULT);
+    }
+    LOG_I(NR_MAC, "RIS PF throughput EWMA alpha = %g\n", alpha);
+  }
+  return alpha;
+}
+
 static int ris_dl_max_mcs_from_rsrp(int inst_rsrp, int default_max_mcs)
 {
   if (!ris_rsrp_mcs_cap_enabled())
@@ -467,8 +490,8 @@ static int collect_dl_candidates(nr_cell_sched_t *cell,
      * UEs don't get stuck with stale byte counts. */
     NR_mac_dir_stats_t *stats = &UE->mac_stats.dl;
     float instant_bps = (float)stats->current_bytes * 8.0f * dl_slots_per_s;
-    // RIS work related: slower throughput filter for PF (was 0.01f)
-    const float ris_thr_a = 0.00005f;
+    // RIS work related: PF throughput-averaging EWMA parameter alpha (upstream default 0.01f)
+    const float ris_thr_a = ris_pf_alpha();
     UE->dl_thr_ue = (1 - ris_thr_a) * UE->dl_thr_ue + ris_thr_a * instant_bps;
     UE->dl_thr_ue_display = (1 - 0.001f) * UE->dl_thr_ue_display + 0.001f * instant_bps;
     stats->current_bytes = 0;
